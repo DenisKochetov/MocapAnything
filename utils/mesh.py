@@ -303,6 +303,7 @@ def extract_mesh_from_bvh(
     scale: float = 1.0,
     mesh_scale: float = 1.0,
     azim: float = 0.0,
+    export_mesh: bool = True,
 ):
     """
     Extract mesh animation from a BVH file and save as mesh sequence.
@@ -352,6 +353,11 @@ def extract_mesh_from_bvh(
 
         verts = torch.matmul(verts, R_torch.T)
         pelvis_pos_scaled = pelvis_pos_scaled @ R.T
+
+    if not export_mesh:
+        if return_root_pos:
+            return pelvis_pos_scaled
+        return None
 
     os.makedirs(save_root, exist_ok=True)
     has_uv = temp_uvs is not None and temp_face_uvs is not None
@@ -449,19 +455,46 @@ def blender_visualize_character_motion(
     else:
         scale = 1.0
 
-    root_pos = extract_mesh_from_bvh(
-        motion_path,
-        base_mesh_path,
-        mesh_path,
-        skin_weight_path,
-        unicube=unicube,
-        vis_skeleton=False,
-        return_root_pos=True,
-        mesh_format=mesh_format,
-        scale=scale,
-        mesh_scale=mesh_scale,
-        azim=azim,
-    )
+    anim_for_frames, _, _ = BVH.load(motion_path)
+    expected_frames = len(anim_for_frames.positions)
+    mesh_ext = ".ply" if mesh_format == "ply" else ".obj"
+    cached_meshes = [
+        name for name in os.listdir(mesh_path)
+        if name.lower().endswith(mesh_ext)
+    ]
+    if (
+        os.environ.get("MOCAP_REUSE_MESH", "1") == "1"
+        and len(cached_meshes) == expected_frames
+    ):
+        print(f"[REUSE] {mesh_path}: {len(cached_meshes)} cached meshes")
+        root_pos = extract_mesh_from_bvh(
+            motion_path,
+            base_mesh_path,
+            mesh_path,
+            skin_weight_path,
+            unicube=unicube,
+            vis_skeleton=False,
+            return_root_pos=True,
+            mesh_format=mesh_format,
+            scale=scale,
+            mesh_scale=mesh_scale,
+            azim=azim,
+            export_mesh=False,
+        )
+    else:
+        root_pos = extract_mesh_from_bvh(
+            motion_path,
+            base_mesh_path,
+            mesh_path,
+            skin_weight_path,
+            unicube=unicube,
+            vis_skeleton=False,
+            return_root_pos=True,
+            mesh_format=mesh_format,
+            scale=scale,
+            mesh_scale=mesh_scale,
+            azim=azim,
+        )
 
     root_pos_sm = sm_loop(root_pos, traj_smooth)
     height = object_position
@@ -522,15 +555,26 @@ def blender_visualize_single_mesh_sequence(
     blender_py_path = os.path.join(current_dir, "blender_mesh_utils.py")
     scene_blend_path = os.path.join(current_dir, scene + ".blend")
 
-    blender_cmd = [
-        blender_path,
-        "-P", blender_py_path,
-        "-b",
-        "--",
-        "--folder", object_path,
-        "--scene", scene_blend_path,
-        "--out-folder", output_image_dir,
-    ]
+    if os.environ.get("BLENDER_VIEWPORT_RENDER", "0") == "1":
+        blender_cmd = [
+            "xvfb-run", "-a",
+            blender_path,
+            "-P", blender_py_path,
+            "--",
+            "--folder", object_path,
+            "--scene", scene_blend_path,
+            "--out-folder", output_image_dir,
+        ]
+    else:
+        blender_cmd = [
+            blender_path,
+            "-b",
+            "-P", blender_py_path,
+            "--",
+            "--folder", object_path,
+            "--scene", scene_blend_path,
+            "--out-folder", output_image_dir,
+        ]
 
     if character_folder:
         blender_cmd += ["--use-mtl", "--character-folder", character_folder]
@@ -545,7 +589,14 @@ def blender_visualize_single_mesh_sequence(
     with open(log_file, "w") as lf:
         subprocess.run(blender_cmd, stdout=lf, stderr=lf, check=True)
 
-    add_background_to_image_folder(output_image_dir, bg_color)
+    if os.environ.get("BLENDER_SKIP_BACKGROUND", "0") != "1":
+        add_background_to_image_folder(output_image_dir, bg_color)
     video_pth = os.path.join(output_dir, f"{video_name}.mp4")
-    convert_images_to_video(output_image_dir, video_pth, fps)
+    convert_images_to_video(
+        output_image_dir,
+        video_pth,
+        fps,
+        crf=int(os.environ.get("FFMPEG_CRF", "18")),
+        preset=os.environ.get("FFMPEG_PRESET", "slow"),
+    )
     

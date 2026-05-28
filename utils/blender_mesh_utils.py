@@ -119,6 +119,23 @@ def update_mesh_vertices(target_obj, ref_obj):
     for i in range(len(target_mesh.vertices)):
         target_mesh.vertices[i].co = ref_mesh.vertices[i].co.copy()
 
+def update_mesh_vertices_from_obj(target_obj, obj_path):
+    """Update target mesh vertices from OBJ vertex lines without importing the OBJ."""
+    target_mesh = target_obj.data
+    coords = []
+    with open(obj_path, "r") as f:
+        for line in f:
+            if line.startswith("v "):
+                parts = line.split()
+                coords.extend((float(parts[1]), float(parts[2]), float(parts[3])))
+    vertex_count = len(coords) // 3
+    if vertex_count != len(target_mesh.vertices):
+        print(f"Vertex count mismatch: {len(target_mesh.vertices)} vs {vertex_count}")
+        return
+    target_mesh.vertices.foreach_set("co", coords)
+    target_mesh.update()
+
+
     fix_normals_if_needed(target_obj)
     target_mesh.update()
 
@@ -193,18 +210,22 @@ if __name__ == '__main__':
     # Load the world
     WORLD_FILE = args.scene
     bpy.ops.wm.open_mainfile(filepath=WORLD_FILE)
-    bpy.context.scene.render.engine = 'CYCLES'
+    render_engine = os.environ.get("BLENDER_RENDER_ENGINE", "CYCLES")
+    bpy.context.scene.render.engine = render_engine
+    bpy.context.scene.render.resolution_percentage = int(os.environ.get("BLENDER_RESOLUTION_PERCENT", "100"))
 
     # Render Optimizations
     bpy.context.scene.render.use_persistent_data = True
-    bpy.context.scene.cycles.samples = 128
-
-    bpy.context.scene.cycles.device = 'GPU'
-    bpy.context.preferences.addons['cycles'
-                                  ].preferences.compute_device_type = 'CUDA'
-    bpy.context.preferences.addons['cycles'].preferences.get_devices()
-    for d in bpy.context.preferences.addons['cycles'].preferences.devices:
-        d['use'] = 1  # Using all devices, include GPU and CPU
+    if render_engine == "CYCLES":
+        bpy.context.scene.cycles.samples = int(os.environ.get("BLENDER_CYCLES_SAMPLES", "128"))
+        bpy.context.scene.cycles.use_denoising = os.environ.get("BLENDER_DENOISE", "1") == "1"
+        bpy.context.scene.cycles.device = 'GPU'
+        bpy.context.preferences.addons['cycles'].preferences.compute_device_type = 'CUDA'
+        bpy.context.preferences.addons['cycles'].preferences.get_devices()
+        for d in bpy.context.preferences.addons['cycles'].preferences.devices:
+            d['use'] = 1  # Using all devices, include GPU and CPU
+    elif render_engine == "BLENDER_EEVEE_NEXT":
+        bpy.context.scene.eevee.taa_render_samples = int(os.environ.get("BLENDER_EEVEE_SAMPLES", "16"))
 
     scene_name = args.scene.split('/')[-1].replace('.blend', '')
     print('scene name:{0}'.format(scene_name))
@@ -303,17 +324,25 @@ if __name__ == '__main__':
         obj_path = os.path.join(mesh_folder, mesh_files[frame_idx])
         file_name = obj_path.split('/')[-1]
 
-        # Load object mesh and set material
-        bpy.ops.wm.obj_import(filepath=obj_path)
-        obj_object = bpy.data.objects[file_name[:-4]]
-        # The default seems 90, 0, 0 while importing .obj into blender
-        obj_object.rotation_euler = (math.radians(90), 0, 0)
-        mesh = obj_object.data
-
-        if args.use_mtl:
-            update_mesh_vertices(base_obj, obj_object)
-            bpy.data.objects.remove(obj_object, do_unlink=True)
+        fast_vertex_update = args.use_mtl and os.environ.get("BLENDER_FAST_VERTEX_UPDATE", "0") == "1"
+        if fast_vertex_update:
+            update_mesh_vertices_from_obj(base_obj, obj_path)
+            mesh = base_obj.data
         else:
+            # Load object mesh and set material
+            bpy.ops.wm.obj_import(filepath=obj_path)
+            obj_object = bpy.data.objects[file_name[:-4]]
+            # The default seems 90, 0, 0 while importing .obj into blender
+            obj_object.rotation_euler = (math.radians(90), 0, 0)
+            mesh = obj_object.data
+
+            if args.use_mtl:
+                update_mesh_vertices(base_obj, obj_object)
+                bpy.data.objects.remove(obj_object, do_unlink=True)
+            else:
+                pass
+
+        if not args.use_mtl:
             for f in mesh.polygons:
                 f.use_smooth = True
             mat = bpy.data.materials.new(name='ObjMaterial')
@@ -334,10 +363,22 @@ if __name__ == '__main__':
         bpy.context.scene.camera = camera
         print('camera_trans: ', camera_trans, camera.location)
 
+        image_format = os.environ.get("BLENDER_IMAGE_FORMAT", "PNG").upper()
+        if image_format in {"JPEG", "JPG"}:
+            bpy.context.scene.render.image_settings.file_format = 'JPEG'
+            bpy.context.scene.render.image_settings.quality = int(os.environ.get("BLENDER_JPEG_QUALITY", "90"))
+            ext = '.jpg'
+        else:
+            bpy.context.scene.render.image_settings.file_format = 'PNG'
+            ext = '.png'
+
         bpy.data.scenes['Scene'].render.filepath = os.path.join(
-            output_dir, ('%05d' % frame_idx) + '.jpg'
+            output_dir, ('%05d' % frame_idx) + ext
         )
-        bpy.ops.render.render(write_still=True)
+        if os.environ.get("BLENDER_VIEWPORT_RENDER", "0") == "1":
+            bpy.ops.render.opengl(write_still=True, view_context=False)
+        else:
+            bpy.ops.render.render(write_still=True)
 
         # Delet materials
         if not args.use_mtl:

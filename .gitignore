@@ -83,6 +83,14 @@ logs/
 output/
 outputs/
 results/
+compare_runs/
+zoo/
+zoo/video*/
+zoo/*_work/
+*_work/
+Truebone_Z-OO/
+bench_*_view*/
+bench_viewport*/
 
 # Config secrets / local overrides
 *.local.yaml

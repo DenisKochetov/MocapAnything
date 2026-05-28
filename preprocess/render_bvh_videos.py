@@ -6,7 +6,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from utils.mesh import blender_visualize_character_motion
 
 character_folder = 'zoo/characters_fix_facezplus'
-blender_pth = '/path/to/blender'
+blender_pth = os.environ.get('BLENDER', 'blender')
 hdri_pth = 'transparent'
 bvh_list = sorted(glob('zoo/bvh/*/*.bvh'))
 
@@ -14,6 +14,10 @@ for motion_pth in bvh_list:
     view = motion_pth.split('/')[-1][:-4]
     motion_name = motion_pth.split('/')[-2]
     out_dir = f'zoo/video/{motion_name}'
+    out_file = os.path.join(out_dir, view + '.mp4')
+    if os.path.exists(out_file):
+        print(f'[SKIP] {out_file} already exists')
+        continue
     print(motion_name)
     character = os.path.join(character_folder, motion_name.split('#')[0])
     blender_visualize_character_motion(
