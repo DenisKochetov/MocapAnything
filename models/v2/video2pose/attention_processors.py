@@ -110,7 +110,7 @@ class SlidingWindowAttnProcessor:
         query = query.permute(0, 2, 1, 3)
         key = key.permute(0, 2, 1, 3)
         value = value.permute(0, 2, 1, 3)
-        attn_scores = torch.matmul(query, key.transpose(-2, -1)) / (head_dim ** 0.5)
+        sdpa_mask = None
 
         # === ✅ 加 joint_mask ===
         if joint_mask is not None and encoder_hidden_states is hidden_states:
@@ -129,21 +129,24 @@ class SlidingWindowAttnProcessor:
                 # === (3) 提取窗口内的 joint_mask → [B, F, win, J]
                 joint_mask_win = joint_mask_pad[:, win_idx, :]
                 # === (4) 对窗口内 joint_mask
-                joint_mask_win = joint_mask_win.reshape(B * F, 1, 1, win * J)  # 改到这里了, 主要是和上面对应
-                # === (6) 扩展到多头 & flatten
-                mask = joint_mask_win.repeat(1, heads, J, 1)
-                # === (7) 应用 mask
-                attn_scores = attn_scores.masked_fill(~mask, float('-inf'))
+                sdpa_mask = joint_mask_win.reshape(B * F, 1, 1, win * J).bool()
 
             # === 普通（非滑窗）模式 ===
             else:
-                # [B, F, J] → [B*F, heads, J, J]
-                base_mask = joint_mask.view(B, seq_len, 1, 1, J).expand(B, seq_len, heads, J, J)
-                mask = base_mask.reshape(B * seq_len, heads, J, J)
-                attn_scores = attn_scores.masked_fill(~mask, float('-inf'))
+                # Broadcast the key mask over heads and query joints.
+                sdpa_mask = joint_mask.reshape(B * seq_len, 1, 1, J).bool()
 
-        attn_probs = attn_scores.softmax(dim=-1)
-        attn_out = torch.matmul(attn_probs, value)
+        # Use fused scaled dot-product attention instead of materializing the
+        # full score and probability tensors. This preserves all trainable
+        # parameters and attention semantics while reducing peak VRAM.
+        attn_out = Func.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=sdpa_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
         attn_out = attn_out.permute(0, 2, 1, 3).reshape(BF, joint_num, heads * head_dim)
         attn_out = attn.to_out(attn_out)
         return attn_out
@@ -170,24 +173,23 @@ class SimpleAttnProcessor:
         key = key.view(B, -1, heads, head_dim).permute(0, 2, 1, 3)
         value = value.view(B, -1, heads, head_dim).permute(0, 2, 1, 3)
 
-        attn_scores = torch.matmul(query, key.transpose(-2, -1)) / (head_dim ** 0.5)
+        sdpa_mask = None
 
         # === 加入 joint_mask（仅 self-attn,N=J）===
         if joint_mask is not None and encoder_hidden_states is None:
-            attn_scores = attn_scores.masked_fill(
-                ~joint_mask.unsqueeze(1).unsqueeze(2), float('-inf')
-            )
+            sdpa_mask = joint_mask.unsqueeze(1).unsqueeze(2).bool()
 
-        # 避免整行 -inf 导致 NaN(与 lab 一致)
-        invalid_rows = torch.isinf(attn_scores).all(dim=-1, keepdim=True)
-        attn_scores = torch.where(invalid_rows, torch.zeros_like(attn_scores), attn_scores)
-
-        attn_probs = attn_scores.softmax(dim=-1)
+        out = Func.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=sdpa_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
 
         # query mask:无效 query 行归零(与 lab 一致)
         if joint_mask is not None and encoder_hidden_states is None:
-            attn_probs = attn_probs * joint_mask.unsqueeze(1).unsqueeze(-1).float()
-
-        out = torch.matmul(attn_probs, value)
+            out = out * joint_mask.unsqueeze(1).unsqueeze(-1).to(out.dtype)
         out = out.permute(0, 2, 1, 3).reshape(B, N, D)
         return attn.to_out(out)

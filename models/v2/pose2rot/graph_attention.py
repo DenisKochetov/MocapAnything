@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as Func
 
 
 # =========================================================
@@ -77,62 +78,83 @@ class GraphMultiHeadAttention(nn.Module):
         key_hop_emb = self.topology_key_emb.weight.view(1, num_hop_types, self.nheads, d_k).transpose(1, 2)
         key_edge_emb = self.edge_key_emb.weight.view(1, num_edge_types, self.nheads, d_k).transpose(1, 2)
 
-        query_hop = torch.matmul(q, query_hop_emb.transpose(2, 3))
-        query_hop = torch.gather(query_hop, 3, distance.unsqueeze(1).repeat(1, self.nheads, 1, 1))
+        # Expanded index views avoid allocating four repeated [B,H,J,J]
+        # int64 tensors. Accumulate the four learned graph biases in-place so
+        # only one [B,H,J,J] bias tensor is live at a time.
+        distance_index = distance.unsqueeze(1).expand(-1, self.nheads, -1, -1)
+        edge_index = edge_attr.unsqueeze(1).expand(-1, self.nheads, -1, -1)
 
-        query_edge = torch.matmul(q, query_edge_emb.transpose(2, 3))
-        query_edge = torch.gather(query_edge, 3, edge_attr.unsqueeze(1).repeat(1, self.nheads, 1, 1))
+        attn_bias = torch.gather(
+            torch.matmul(q, query_hop_emb.transpose(2, 3)), 3, distance_index
+        )
+        attn_bias.add_(torch.gather(
+            torch.matmul(k, key_hop_emb.transpose(2, 3)), 3, distance_index
+        ))
+        attn_bias.add_(torch.gather(
+            torch.matmul(q, query_edge_emb.transpose(2, 3)), 3, edge_index
+        ))
+        attn_bias.add_(torch.gather(
+            torch.matmul(k, key_edge_emb.transpose(2, 3)), 3, edge_index
+        ))
+        attn_bias.mul_(self.scale)
 
-        key_hop = torch.matmul(k, key_hop_emb.transpose(2, 3))
-        key_hop = torch.gather(key_hop, 3, distance.unsqueeze(1).repeat(1, self.nheads, 1, 1))
-
-        key_edge = torch.matmul(k, key_edge_emb.transpose(2, 3))
-        key_edge = torch.gather(key_edge, 3, edge_attr.unsqueeze(1).repeat(1, self.nheads, 1, 1))
-
-        spatial_bias = query_hop + key_hop
-        edge_bias = query_edge + key_edge
-
-        attn_score = torch.matmul(q, k.transpose(2, 3)) + spatial_bias + edge_bias
-        attn_score = attn_score * self.scale
-
+        # A finite minimum is more stable than -inf in SDPA backward on older
+        # CUDA architectures such as V100. Track fully masked query rows and
+        # explicitly zero their outputs after attention.
+        mask_value = torch.finfo(attn_bias.dtype).min
+        invalid_rows = torch.zeros(
+            (batch_size, 1, seq_len, 1),
+            dtype=torch.bool,
+            device=attn_bias.device,
+        )
         if tree_mask is not None and self.use_tree_mask:
-            attn_score = attn_score.masked_fill(~tree_mask[:, None, :, :], float("-inf"))
-
+            tree_valid = tree_mask[:, None, :, :]
+            attn_bias.masked_fill_(~tree_valid, mask_value)
+            invalid_rows = invalid_rows | ~tree_valid.any(dim=-1, keepdim=True)
         if mask is not None:
-            mask_k = mask[:, None, None, :]
-            attn_score = attn_score.masked_fill(~mask_k, float("-inf"))
-
-        invalid_rows = torch.isinf(attn_score).all(dim=-1, keepdim=True)
-        attn_score = torch.where(invalid_rows, torch.zeros_like(attn_score), attn_score)
-
-        attn = torch.softmax(attn_score.float(), dim=-1).to(attn_score.dtype)
-
-        if mask is not None:
-            mask_q = mask[:, None, :, None].float()
-            attn = attn * mask_q
-
-        if tree_mask is not None and self.use_tree_mask:
-            attn = attn * tree_mask[:, None, :, :].float()
-
-        attn = self.dropout(attn)
+            key_valid = mask[:, None, None, :]
+            attn_bias.masked_fill_(~key_valid, mask_value)
+            invalid_rows = invalid_rows | ~key_valid.any(dim=-1, keepdim=True)
 
         if self.value_emb_flag:
+            # The value-embedding variant needs explicit probabilities for
+            # scatter_add. Keep its legacy path while sharing the lean bias
+            # construction above.
+            attn_score = torch.matmul(q, k.transpose(2, 3)).mul_(self.scale)
+            attn_score.add_(attn_bias)
+            invalid_rows = torch.isinf(attn_score).all(dim=-1, keepdim=True)
+            attn_score = torch.where(invalid_rows, torch.zeros_like(attn_score), attn_score)
+            attn = torch.softmax(attn_score.float(), dim=-1).to(attn_score.dtype)
+            if mask is not None:
+                attn = attn * mask[:, None, :, None].to(attn.dtype)
+            if tree_mask is not None and self.use_tree_mask:
+                attn = attn * tree_mask[:, None, :, :].to(attn.dtype)
+            attn = self.dropout(attn)
+
             value_hop_emb = self.topology_value_emb.weight.view(1, num_hop_types, self.nheads, d_k).transpose(1, 2)
             value_edge_emb = self.edge_value_emb.weight.view(1, num_edge_types, self.nheads, d_k).transpose(1, 2)
-
             value_hop_att = torch.zeros((batch_size, self.nheads, seq_len, num_hop_types), device=q.device, dtype=attn.dtype)
-            value_hop_att = torch.scatter_add(
-                value_hop_att, 3, distance.unsqueeze(1).repeat(1, self.nheads, 1, 1), attn
-            )
-
+            value_hop_att = torch.scatter_add(value_hop_att, 3, distance_index, attn)
             value_edge_att = torch.zeros((batch_size, self.nheads, seq_len, num_edge_types), device=q.device, dtype=attn.dtype)
-            value_edge_att = torch.scatter_add(
-                value_edge_att, 3, edge_attr.unsqueeze(1).repeat(1, self.nheads, 1, 1), attn
-            )
-
-        x = torch.matmul(attn, v)
-        if self.value_emb_flag:
+            value_edge_att = torch.scatter_add(value_edge_att, 3, edge_index, attn)
+            x = torch.matmul(attn, v)
             x = x + torch.matmul(value_hop_att, value_hop_emb) + torch.matmul(value_edge_att, value_edge_emb)
+        else:
+            x = Func.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_bias,
+                dropout_p=self.dropout.p if self.training else 0.0,
+                is_causal=False,
+                scale=self.scale,
+            )
+            x = torch.where(invalid_rows, torch.zeros_like(x), x)
+            if mask is not None:
+                x = x * mask[:, None, :, None].to(x.dtype)
+            if tree_mask is not None and self.use_tree_mask:
+                valid_tree_rows = tree_mask.any(dim=-1)[:, None, :, None]
+                x = x * valid_tree_rows.to(x.dtype)
 
         x = x.transpose(1, 2).contiguous().view(batch_size, -1, self.nheads * d_v)
         x = self.output_layer(x)
